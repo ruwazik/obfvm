@@ -406,7 +406,11 @@ impl ObfVmApp {
                 cols[0].group(|ui| {
                     ui.heading("CMD Key Prompt Gate");
                     ui.add_space(4.0);
-                    ui.checkbox(&mut self.opts.require_key_prompt, "Require Key in Stage-1 (Locks Stage-2 + .obfvm)");
+                    if ui.checkbox(&mut self.opts.require_key_prompt, "Require Key in Stage-1 (Locks Stage-2 + .obfvm)").changed() {
+                        if self.opts.require_key_prompt {
+                            self.opts.dynamic_codegen = true;
+                        }
+                    }
                     if self.opts.require_key_prompt {
                         ui.checkbox(&mut self.opts.anti_pipe_oracle, "Anti-Pipe Oracle (Block stdin pipe brute-force)");
                         ui.horizontal(|ui| {
@@ -488,7 +492,11 @@ impl ObfVmApp {
                         rep.lifted_instructions,
                         rep.total_instructions
                     ));
-                    ui.label(format!("Rolling Key: 0x{:016X}", rep.rolling_key));
+                    ui.label(format!(
+                        "Rolling Key: 0x{:016X}  |  CMD Key Prompt: {}",
+                        rep.rolling_key,
+                        if self.opts.require_key_prompt { "ON" } else { "OFF" }
+                    ));
                 });
             }
         });

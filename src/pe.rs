@@ -476,7 +476,19 @@ impl PeFile {
         );
 
         let aligned_raw_size = align_up(payload.len().max(1) as u32, self.file_alignment);
-        let raw_ptr = align_up(self.data.len() as u32, self.file_alignment) as usize;
+        let pe_sections_end = self
+            .sections
+            .iter()
+            .map(|s| s.pointer_to_raw_data + s.size_of_raw_data)
+            .max()
+            .unwrap_or(self.size_of_headers);
+        let raw_ptr = align_up(pe_sections_end, self.file_alignment) as usize;
+        let has_overlay = raw_ptr < self.data.len();
+        let overlay = if has_overlay {
+            self.data.split_off(raw_ptr)
+        } else {
+            Vec::new()
+        };
 
         if self.data.len() < raw_ptr {
             self.data.resize(raw_ptr, 0);
@@ -487,7 +499,7 @@ impl PeFile {
             self.data.resize(target_len, 0);
         }
 
-        // Encode name: inline if <= 8 bytes, else COFF string table at EOF
+        // Encode name: inline if <= 8 bytes, else COFF string table right after `.key-` (before overlay)
         let mut raw_name = [0u8; 8];
         if name.len() <= 8 {
             raw_name[..name.len()].copy_from_slice(name.as_bytes());
@@ -503,6 +515,10 @@ impl PeFile {
             let b = slash_name.as_bytes();
             let n = b.len().min(8);
             raw_name[..n].copy_from_slice(&b[..n]);
+        }
+
+        if !overlay.is_empty() {
+            self.data.extend_from_slice(&overlay);
         }
 
         let virtual_size = payload.len().max(1) as u32;

@@ -296,6 +296,7 @@ pub fn protect_pe(mut pe: PeFile, opts: &ProtectOptions) -> Result<(Vec<u8>, Pro
         pe.section_alignment,
     );
 
+    let use_dynamic = opts.dynamic_codegen || opts.require_key_prompt;
     let use_key_prompt = opts.require_key_prompt;
     let prompt_key_mask = if use_key_prompt {
         if pe.is_64bit {
@@ -316,7 +317,7 @@ pub fn protect_pe(mut pe: PeFile, opts: &ProtectOptions) -> Result<(Vec<u8>, Pro
     let mut inline_vm_funcs = 0usize;
 
     // Build placeholder stub first to know exact `stub_len`
-    let dummy_stub = if pe.is_64bit && opts.dynamic_codegen && oep_rva != 0 {
+    let dummy_stub = if pe.is_64bit && use_dynamic && oep_rva != 0 {
         build_x64_cascaded_stub(&StubConfig {
             stub_rva: key_sec_rva + 124,
             key_hdr_rva: key_sec_rva,
@@ -423,7 +424,7 @@ pub fn protect_pe(mut pe: PeFile, opts: &ProtectOptions) -> Result<(Vec<u8>, Pro
     }
 
     // 3. Optional TLS Callback (runs BEFORE AddressOfEntryPoint)
-    if pe.is_64bit && !pe.is_dll && opts.tls_callback && opts.dynamic_codegen {
+    if pe.is_64bit && !pe.is_dll && opts.tls_callback && use_dynamic {
         while post_stub_data.len() % 8 != 0 {
             post_stub_data.push(0);
         }
@@ -515,9 +516,15 @@ pub fn protect_pe(mut pe: PeFile, opts: &ProtectOptions) -> Result<(Vec<u8>, Pro
     }
     let stub_rva = key_sec_rva + key_payload.len() as u32;
     let enc_file_off = code_sec.pointer_to_raw_data + (enc_rva - sec_start);
-    let key_hdr_file_off = crate::pe::align_up(pe.data.len() as u32, pe.file_alignment);
+    let pe_sections_end = pe
+        .sections
+        .iter()
+        .map(|s| s.pointer_to_raw_data + s.size_of_raw_data)
+        .max()
+        .unwrap_or(pe.size_of_headers);
+    let key_hdr_file_off = crate::pe::align_up(pe_sections_end, pe.file_alignment);
 
-    if opts.dynamic_codegen && oep_rva != 0 {
+    if use_dynamic && oep_rva != 0 {
         let stub = if pe.is_64bit {
             build_x64_cascaded_stub(&StubConfig {
                 stub_rva,
