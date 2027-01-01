@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 
 use crate::keygen::{encrypt_stream_32_v2, encrypt_stream_v2, fnv1a_64, KeyConfig};
 use crate::pe::{
-    PeFile, DIR_BASERELOC, DIR_TLS, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA,
+    PeFile, DIR_BASERELOC, DIR_DELAY_IMPORT, DIR_EXCEPTION, DIR_IAT, DIR_IMPORT,
+    DIR_LOAD_CONFIG, DIR_TLS, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA,
     IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
 };
 use crate::vm::{
@@ -130,23 +131,23 @@ pub fn protect_pe(mut pe: PeFile, opts: &ProtectOptions) -> Result<(Vec<u8>, Pro
         pe.scramble_iat_hints();
     }
 
-    // Locate the primary code section (.text or section containing OEP)
+    // Locate the primary code section (prefer backed section containing OEP, then .text)
     let code_sec_idx = pe
         .sections
         .iter()
-        .position(|s| s.name == ".text")
-        .or_else(|| {
-            pe.sections.iter().position(|s| {
-                oep_rva >= s.virtual_address
-                    && oep_rva < s.virtual_address + s.virtual_size.max(s.size_of_raw_data)
-            })
+        .position(|s| {
+            s.size_of_raw_data > 0
+                && oep_rva >= s.virtual_address
+                && oep_rva < s.virtual_address + s.virtual_size.max(s.size_of_raw_data)
         })
+        .or_else(|| pe.sections.iter().position(|s| s.name == ".text" && s.size_of_raw_data > 0))
         .or_else(|| {
             pe.sections
                 .iter()
-                .position(|s| (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)
+                .position(|s| s.size_of_raw_data > 0 && (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)
         })
-        .context("No executable code section (.text) found in PE")?;
+        .or_else(|| pe.sections.iter().position(|s| s.name == ".text"))
+        .context("No executable code section found in PE")?;
 
     // Rename .text -> .obfvm (or user-specified name)
     pe.rename_section(code_sec_idx, &opts.code_section_name)?;
@@ -205,30 +206,58 @@ pub fn protect_pe(mut pe: PeFile, opts: &ProtectOptions) -> Result<(Vec<u8>, Pro
         }
     }
 
-    // Determine safe encryption range in .obfvm (avoiding any .reloc fixup slots)
+    // Determine safe encryption range in .obfvm (avoiding .reloc fixups and loader-read DataDirectories)
     let sec_start = code_sec.virtual_address;
     let sec_raw_limit = code_sec.virtual_size.min(code_sec.size_of_raw_data);
     let sec_end = sec_start + sec_raw_limit;
     let reloc_rvas = collect_relocs_in_range(&pe, sec_start, sec_end);
     let slot_size = if pe.is_64bit { 8u32 } else { 4u32 };
 
+    let mut excluded: Vec<(u32, u32)> = reloc_rvas
+        .iter()
+        .map(|&r| (r, (r + slot_size).min(sec_end)))
+        .collect();
+    for dir_idx in [
+        DIR_IMPORT,
+        2usize, // IMAGE_DIRECTORY_ENTRY_RESOURCE
+        DIR_EXCEPTION,
+        DIR_TLS,
+        DIR_LOAD_CONFIG,
+        DIR_IAT,
+        DIR_DELAY_IMPORT,
+        14usize, // IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR
+    ] {
+        if let Some(dd) = pe.data_directories.get(dir_idx) {
+            if dd.virtual_address != 0 && dd.size != 0 {
+                let d_start = dd.virtual_address;
+                let d_end = dd.virtual_address.saturating_add(dd.size);
+                if d_end > sec_start && d_start < sec_end {
+                    excluded.push((d_start.max(sec_start), d_end.min(sec_end)));
+                }
+            }
+        }
+    }
+    excluded.sort_unstable();
+
     let (enc_rva, safe_enc_len) = if opts.encrypt_code && opts.dynamic_codegen && sec_raw_limit > 0 {
-        if reloc_rvas.is_empty() {
+        if excluded.is_empty() {
             (sec_start, sec_raw_limit)
         } else {
-            // Find the largest contiguous reloc-free interval containing OEP (or first reloc-free interval)
+            // Find the largest contiguous excluded-free interval containing OEP (or first such interval)
             let mut best = (sec_start, 0u32);
             let mut cur_start = sec_start;
-            for &r in &reloc_rvas {
-                if r > cur_start {
-                    let len = r - cur_start;
-                    let contains_oep = oep_rva >= cur_start && oep_rva < r;
+            for (ex_start, ex_end) in excluded {
+                if ex_start > cur_start {
+                    let len = ex_start - cur_start;
+                    let contains_oep = oep_rva >= cur_start && oep_rva < ex_start;
                     let best_contains = oep_rva >= best.0 && oep_rva < best.0 + best.1;
                     if (contains_oep && !best_contains) || (contains_oep == best_contains && len > best.1) {
                         best = (cur_start, len);
                     }
                 }
-                cur_start = (r + slot_size).min(sec_end);
+                if ex_end > cur_start {
+                    cur_start = ex_end.min(sec_end);
+                }
             }
             if sec_end > cur_start {
                 let len = sec_end - cur_start;
@@ -444,6 +473,7 @@ pub fn protect_pe(mut pe: PeFile, opts: &ProtectOptions) -> Result<(Vec<u8>, Pro
 
         let mut raw_start_va = 0u64;
         let mut raw_end_va = 0u64;
+        let mut idx_va = pe.image_base + tls_index_rva as u64;
         let mut zero_fill = 0u32;
         let mut tls_chars = 0u32;
         if let Some(existing_tls) = pe.data_directories.get(DIR_TLS).cloned() {
@@ -452,6 +482,10 @@ pub fn protect_pe(mut pe: PeFile, opts: &ProtectOptions) -> Result<(Vec<u8>, Pro
                     if toff + 40 <= pe.data.len() {
                         raw_start_va = u64::from_le_bytes(pe.data[toff..toff + 8].try_into().unwrap());
                         raw_end_va = u64::from_le_bytes(pe.data[toff + 8..toff + 16].try_into().unwrap());
+                        let old_idx_va = u64::from_le_bytes(pe.data[toff + 16..toff + 24].try_into().unwrap());
+                        if old_idx_va != 0 {
+                            idx_va = old_idx_va;
+                        }
                         let old_cb_va = u64::from_le_bytes(pe.data[toff + 24..toff + 32].try_into().unwrap());
                         zero_fill = u32::from_le_bytes(pe.data[toff + 32..toff + 36].try_into().unwrap());
                         tls_chars = u32::from_le_bytes(pe.data[toff + 36..toff + 40].try_into().unwrap());
@@ -479,7 +513,7 @@ pub fn protect_pe(mut pe: PeFile, opts: &ProtectOptions) -> Result<(Vec<u8>, Pro
         let tls_dir_rva = post_stub_base_rva + post_stub_data.len() as u32;
         post_stub_data.extend_from_slice(&raw_start_va.to_le_bytes());
         post_stub_data.extend_from_slice(&raw_end_va.to_le_bytes());
-        post_stub_data.extend_from_slice(&(pe.image_base + tls_index_rva as u64).to_le_bytes());
+        post_stub_data.extend_from_slice(&idx_va.to_le_bytes());
         post_stub_data.extend_from_slice(&(pe.image_base + callbacks_rva as u64).to_le_bytes());
         post_stub_data.extend_from_slice(&zero_fill.to_le_bytes());
         post_stub_data.extend_from_slice(&tls_chars.to_le_bytes());

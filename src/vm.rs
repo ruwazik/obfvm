@@ -1608,19 +1608,19 @@ fn emit_x64_key_prompt(s2: &mut Vec<u8>, anti_pipe_oracle: bool) {
     s2[jz_k2] = (kdone - (jz_k2 + 1)) as u8;
     s2[jz_k3] = (kdone - (jz_k3 + 1)) as u8;
 
-    // If AllocConsole() created a new console (GUI app), close it with FreeConsole()
-    s2.extend_from_slice(&[0x83, 0x7C, 0x24, 0x64, 0x00, 0x74, 0x11]); // cmp dword [rsp+0x64], 0; je +17
-    emit_call_resolve(s2, b"FreeConsole");
-    s2.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x02, 0xFF, 0xD0]); // test rax, rax; jz +2; call rax
-
     if anti_pipe_oracle {
-        // GetConsoleMode(r15 = hIn, [rsp+0x60]): returns 0 on pipes/redirects!
+        // GetConsoleMode(r15 = hIn, [rsp+0x60]) MUST run BEFORE FreeConsole()!
         emit_call_resolve(s2, b"GetConsoleMode");
         s2.extend_from_slice(&[0x4C, 0x89, 0xF9, 0x48, 0x8D, 0x54, 0x24, 0x60]); // mov rcx, r15; lea rdx, [rsp+0x60]
         s2.extend_from_slice(&[0xFF, 0xD0, 0x85, 0xC0, 0x75, 0x0D]); // call rax; test eax, eax; jnz +13
         s2.extend_from_slice(&[0x49, 0xB8, 0x01, 0x00, 0x37, 0x13, 0xFE, 0xCA, 0xAD, 0xDE]); // mov r8, 0xDEADCAFE13370001
         s2.extend_from_slice(&[0x4D, 0x31, 0xC4]); // xor r12, r8
     }
+
+    // If AllocConsole() created a new console (GUI app), close it with FreeConsole()
+    s2.extend_from_slice(&[0x83, 0x7C, 0x24, 0x64, 0x00, 0x74, 0x11]); // cmp dword [rsp+0x64], 0; je +17
+    emit_call_resolve(s2, b"FreeConsole");
+    s2.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x02, 0xFF, 0xD0]); // test rax, rax; jz +2; call rax
 
     // Restore stack and preserved registers
     s2.extend_from_slice(&[0x48, 0x89, 0xEC]); // mov rsp, rbp
